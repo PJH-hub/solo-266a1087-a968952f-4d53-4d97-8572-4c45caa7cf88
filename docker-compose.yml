@@ -2,6 +2,7 @@ services:
   db:
     image: postgres:16-alpine
     container_name: gsb-db
+    command: ["postgres", "-c", "max_connections=200"]
     environment:
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: postgres
@@ -33,16 +34,54 @@ services:
       retries: 30
     networks: [gsb]
 
-  dispatch:
+  # Active-active dispatch end #1 — host port 8000 -> container 8000.
+  dispatch-a:
     build: ./dispatch
-    container_name: gsb-dispatch
+    image: gsb-dispatch:latest
+    container_name: gsb-dispatch-8000
     environment:
       DB_DSN: postgresql://postgres:postgres@db:5432/dispatch
       REDIS_OLD_URL: redis://mq-old:6379/0
       REDIS_NEW_URL: redis://mq-new:6379/0
       SWEEP_INTERVAL_MS: "100"
+      POINTER_REFRESH_MS: "20"
+      CLAIM_POLL_MS: "250"
+      GUNICORN_THREADS: "128"
+      DB_POOL_MAX: "48"
+      DISPATCH_INSTANCE: dispatch-8000
     ports:
       - "8000:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+      mq-old:
+        condition: service_healthy
+      mq-new:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2)"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    networks: [gsb]
+
+  # Active-active dispatch end #2 — host port 8001 -> container 8000.
+  dispatch-b:
+    build: ./dispatch
+    image: gsb-dispatch:latest
+    container_name: gsb-dispatch-8001
+    environment:
+      DB_DSN: postgresql://postgres:postgres@db:5432/dispatch
+      REDIS_OLD_URL: redis://mq-old:6379/0
+      REDIS_NEW_URL: redis://mq-new:6379/0
+      SWEEP_INTERVAL_MS: "100"
+      POINTER_REFRESH_MS: "20"
+      CLAIM_POLL_MS: "250"
+      GUNICORN_THREADS: "128"
+      DB_POOL_MAX: "48"
+      DISPATCH_INSTANCE: dispatch-8001
+    ports:
+      - "8001:8000"
     depends_on:
       db:
         condition: service_healthy
@@ -61,17 +100,32 @@ services:
     build: ./stress
     container_name: gsb-stress
     environment:
-      DISPATCH_URL: http://dispatch:8000
+      # Both active-active ends on the compose network (container port 8000).
+      DISPATCH_URLS: http://dispatch-a:8000,http://dispatch-b:8000
+      DISPATCH_URL: http://dispatch-a:8000
+      SCENARIO: all
+      DOCKER_RESET: "1"
       OLD_MQ_CONTAINER: gsb-mq-old
+      MQ_OLD_CONTAINER: gsb-mq-old
+      MQ_NEW_CONTAINER: gsb-mq-new
+      DB_CONTAINER: gsb-db
       STOP_OLD_MQ: "1"
-      NUM_ORDERS: "120"
-      WORKERS: "8"
+      NUM_ORDERS: "6000"
+      MIN_OLD_DEPTH: "5000"
+      WORKERS: "40"
+      REPORT_WORKERS: "16"
+      CUT_BURST: "6"
+      SEED: "20261210"
+      GLOBAL_DEADLINE_S: "300"
     volumes:
       # required so the client can stop the old queue container mid-scenario
+      # and reset the shared state between the micro and big scenarios.
       - /var/run/docker.sock:/var/run/docker.sock
     depends_on:
-      dispatch:
-        condition: service_started
+      dispatch-a:
+        condition: service_healthy
+      dispatch-b:
+        condition: service_healthy
     networks: [gsb]
 
 networks:

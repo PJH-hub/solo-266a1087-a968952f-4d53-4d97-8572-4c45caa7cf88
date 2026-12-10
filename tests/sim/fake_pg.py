@@ -1,8 +1,9 @@
 """In-process psycopg2 stand-in for the local simulation.
 
 Implements the exact semantics of the fixed set of SQL statements issued by
-dispatch/app.py against an in-memory orders table, under a single lock (which
-gives the conditional UPDATEs the same atomicity Postgres row locks provide).
+dispatch/app.py against an in-memory orders + queue_meta table, under a
+single lock (which gives the conditional UPDATEs and the advisory lock the
+same atomicity Postgres provides).
 """
 
 import threading
@@ -18,10 +19,46 @@ _LOCK = threading.RLock()
 _ROWS = []
 _NEXT_ID = 1
 _SEQ = 0
+_META = None
+_ADV_LOCK = threading.Lock()
 
 
 def _now():
     return datetime.now(timezone.utc)
+
+
+def _fresh_meta():
+    return {
+        "id": 1,
+        "current_queue": "old",
+        "cutover_state": "idle",
+        "from_queue": None,
+        "to_queue": None,
+        "started_at": None,
+        "completed_at": None,
+        "duration_ms": None,
+        "drained": 0,
+        "cutover_seq": 0,
+        "updated_at": _now(),
+    }
+
+
+_META = _fresh_meta()
+
+
+def reset():
+    """Restore the whole fake database (used between sim scenarios)."""
+    global _ROWS, _NEXT_ID, _SEQ, _META, _ADV_LOCK
+    with _LOCK:
+        _ROWS = []
+        _NEXT_ID = 1
+        _SEQ = 0
+        _META = _fresh_meta()
+        try:
+            _ADV_LOCK.release()
+        except RuntimeError:
+            pass
+        _ADV_LOCK = threading.Lock()
 
 
 def _norm(sql):
@@ -63,6 +100,60 @@ class Cursor:
             self._results = [{"n": _SEQ}]
             return
 
+        # ---- queue_meta ----------------------------------------------------
+        if s.startswith("INSERT INTO QUEUE_META"):
+            return  # singleton row always exists in the fake
+
+        if s.startswith("SELECT ID, CURRENT_QUEUE"):
+            self._results = [dict(_META)]
+            return
+
+        if s.startswith("SELECT PG_TRY_ADVISORY_LOCK"):
+            got = _ADV_LOCK.acquire(blocking=False)
+            self._results = [(got,)]
+            return
+
+        if s.startswith("SELECT PG_ADVISORY_UNLOCK"):
+            try:
+                _ADV_LOCK.release()
+                ok = True
+            except RuntimeError:
+                ok = False
+            self._results = [(ok,)]
+            return
+
+        if s.startswith("UPDATE QUEUE_META SET CURRENT_QUEUE"):
+            target, source, to_q = p
+            _META["current_queue"] = target
+            _META["cutover_state"] = "in_progress"
+            _META["from_queue"] = source
+            _META["to_queue"] = to_q
+            _META["started_at"] = _now()
+            _META["completed_at"] = None
+            _META["duration_ms"] = None
+            _META["drained"] = 0
+            _META["cutover_seq"] += 1
+            _META["updated_at"] = _now()
+            self.rowcount = 1
+            return
+
+        if s.startswith("UPDATE QUEUE_META SET DRAINED"):
+            (_META["drained"],) = p
+            _META["updated_at"] = _now()
+            self.rowcount = 1
+            return
+
+        if s.startswith("UPDATE QUEUE_META SET CUTOVER_STATE='COMPLETED'"):
+            duration_ms, drained = p
+            _META["cutover_state"] = "completed"
+            _META["completed_at"] = _now()
+            _META["duration_ms"] = duration_ms
+            _META["drained"] = drained
+            _META["updated_at"] = _now()
+            self.rowcount = 1
+            return
+
+        # ---- orders --------------------------------------------------------
         if s.startswith("INSERT INTO ORDERS"):
             dno, station, seq, channel, peak = p
             for r in _ROWS:
